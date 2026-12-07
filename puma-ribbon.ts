@@ -832,12 +832,14 @@ function wavesAt(u: number) {
 const STRIDE = 5;
 let geom = new Float32Array(0);
 let columnCount = 1;
+/** 直向時飄帶由上往下，columnCount 沿畫面高度算，pixelHeight 沿寬度算 */
+let vertical = false;
 /** 舞台高度，以半格像素計。一列終端格是兩點 */
 let pixelHeight = 2;
 
 function syncViewport(columns: number, cellRows: number) {
-  columnCount = Math.max(1, columns);
-  pixelHeight = Math.max(2, cellRows * 2);
+  columnCount = Math.max(1, vertical ? cellRows * 2 : columns);
+  pixelHeight = Math.max(2, vertical ? columns : cellRows * 2);
 }
 
 /** 飄帶全寬。跟貼圖的長寬對齊，畫面上的印刷才不會被拉寬或壓扁 */
@@ -929,8 +931,14 @@ function drawRibbon(frame: Frame, rect: Rect) {
     const y = (row - rect.y) * 2;
     for (let column = left; column < right; column++) {
       const x = column - rect.x;
-      const upper = shadePixel(x, y, height);
-      const lower = shadePixel(x, y + 1, height);
+      // 直向是橫向順時針轉 90°，橫跨飄帶的方向要反過來，字才不會變鏡像
+      const across = rect.columns - 1 - x;
+      const upper = vertical
+        ? shadePixel(y, across, rect.columns)
+        : shadePixel(x, y, height);
+      const lower = vertical
+        ? shadePixel(y + 1, across, rect.columns)
+        : shadePixel(x, y + 1, height);
       if (upper < 0 && lower < 0) continue;
       if (upper >= 0 && lower >= 0) {
         const at = ((y & 3) << 2) | (x & 3);
@@ -982,7 +990,9 @@ function drawFooter(frame: Frame, footer: Rect) {
   const labelX = Math.max(footer.x, footer.x + footer.columns - labelWidth - 1);
   text(frame, labelX, footer.y, label, frame.theme.muted);
 
-  const hint = "drag pan   scroll ↕zoom ↔pan   ↑↓ wind   r   q";
+  const hint = vertical
+    ? "drag pan   scroll ↕pan ↔zoom   ↑↓ wind   v   r   q"
+    : "drag pan   scroll ↕zoom ↔pan   ↑↓ wind   v   r   q";
   if (footer.x + 1 + widthOf(hint) < labelX - 1) {
     text(frame, footer.x + 1, footer.y, hint, frame.theme.muted);
   }
@@ -992,9 +1002,8 @@ function view(frame: Frame) {
   const [stage, footer] = split(frame.rect, "rows", [-1, 1]);
   if (!stage || !footer) return;
 
-  const width = stage.columns;
   const time = frame.time / 1000;
-  syncViewport(width, stage.rows);
+  syncViewport(stage.columns, stage.rows);
   syncBreath(time);
   coast(time);
   syncWheelZoom(time);
@@ -1002,10 +1011,10 @@ function view(frame: Frame) {
   syncRecenter(time);
   advanceWaves(time);
 
-  if (geom.length < width * STRIDE) {
-    geom = new Float32Array(width * STRIDE);
+  if (geom.length < columnCount * STRIDE) {
+    geom = new Float32Array(columnCount * STRIDE);
   }
-  for (let x = 0; x < width; x++) {
+  for (let x = 0; x < columnCount; x++) {
     writeRibbon(ribbonU(x), time, geom, x * STRIDE);
   }
 
@@ -1027,19 +1036,30 @@ function keys(key: Key, frame: Frame) {
     const mouse = key.mouse;
     const columns = Math.max(1, frame.rect.columns);
     const rows = Math.max(1, frame.rect.rows - 1);
-    const anchorX =
+    const screenX =
       columns <= 1 ? 0 : Math.max(0, Math.min(1, mouse.x / (columns - 1)));
-    const anchorY = Math.max(0, Math.min(1, mouse.y / rows));
-    if (mouse.action === "scroll-up") {
+    const screenY = Math.max(0, Math.min(1, mouse.y / rows));
+    // anchorX 沿飄帶，anchorY 橫跨飄帶
+    const anchorX = vertical ? screenY : screenX;
+    const anchorY = vertical ? 1 - screenX : screenY;
+    // 直向時滾輪跟著轉：上下平移，左右縮放
+    let action: string = mouse.action;
+    if (vertical) {
+      if (action === "scroll-up") action = "scroll-left";
+      else if (action === "scroll-down") action = "scroll-right";
+      else if (action === "scroll-left") action = "scroll-up";
+      else if (action === "scroll-right") action = "scroll-down";
+    }
+    if (action === "scroll-up") {
       wheelZoom(-WHEEL_ZOOM_STEP, anchorX, anchorY);
       return true;
     }
-    if (mouse.action === "scroll-down") {
+    if (action === "scroll-down") {
       wheelZoom(WHEEL_ZOOM_STEP, anchorX, anchorY);
       return true;
     }
-    if (mouse.action === "scroll-left" || mouse.action === "scroll-right") {
-      const step = (mouse.action === "scroll-left" ? -1 : 1) * SCROLL_COLUMNS;
+    if (action === "scroll-left" || action === "scroll-right") {
+      const step = (action === "scroll-left" ? -1 : 1) * SCROLL_COLUMNS;
       scrollBy(frame.time / 1000, step);
       return true;
     }
@@ -1073,16 +1093,26 @@ function keys(key: Key, frame: Frame) {
     const dy = mouse.y - dragY;
     dragX = mouse.x;
     dragY = mouse.y;
-    const deltaU = -dx * unitsPerPixel();
+    // 一列是兩個半格像素
+    const deltaU = -(vertical ? dy * 2 : dx) * unitsPerPixel();
+    const across = vertical ? -dx / columns : dy / rows;
     cameraU += deltaU;
-    cameraY -= dy / rows / cameraZoom();
-    if (dy !== 0) stopRecenter();
+    cameraY -= across / cameraZoom();
+    if (across !== 0) stopRecenter();
     clampCamera();
     noteSlide(frame.time / 1000, deltaU);
     noteFlick(frame.time / 1000);
     return true;
   }
 
+  if (matchesShortcut(key, "v")) {
+    vertical = !vertical;
+    clearScroll();
+    flickSamples.length = 0;
+    dragging = false;
+    dragX = -1;
+    return true;
+  }
   if (matchesShortcut(key, "r")) {
     resetView(frame.time / 1000);
     return true;
